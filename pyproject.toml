@@ -28,6 +28,7 @@ classifiers = [
 ]
 dependencies = [
     "matplotlib",  # for scatter plots
+    "psutil",  # cross-platform process/CPU time (replaces /proc on macOS)
     "simplejson",  # optional, speeds up reading properties files
     "txt2tags>=3.6",  # for HTML and Latex reports
 ]

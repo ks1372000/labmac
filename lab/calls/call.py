@@ -4,12 +4,14 @@ import logging
 import math
 import os
 import resource
-import select
+import selectors
 import signal
 import subprocess
 import sys
 import threading
 import time
+
+import psutil
 
 
 def set_limit(kind, soft_limit, hard_limit):
@@ -28,31 +30,19 @@ def get_process_cpu_time(pid):
     Return None if the process doesn't exist or cannot be accessed.
     """
     try:
-        with open(f"/proc/{pid}/stat") as f:
-            stat = f.read().split()
-            # Fields 14 and 15 are utime and stime in clock ticks
-            utime = int(stat[13])
-            stime = int(stat[14])
-            # Convert clock ticks to seconds (typically 100 ticks per second)
-            clock_ticks_per_sec = os.sysconf("SC_CLK_TCK")
-            return (utime + stime) / clock_ticks_per_sec
-    except (OSError, IndexError, ValueError):
+        times = psutil.Process(pid).cpu_times()
+        return times.user + times.system
+    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
         return None
 
 
 def get_direct_children(pid):
     """
-    Get list of direct child PIDs from /proc/{pid}/task/{pid}/children.
-
-    This is much more efficient than scanning all /proc entries.
-    Available since Linux 3.5.
+    Get list of direct child PIDs for the given process.
     """
     try:
-        # Read the children file which contains space-separated PIDs.
-        with open(f"/proc/{pid}/task/{pid}/children") as f:
-            children = f.read().strip().split()
-            return [int(child) for child in children if child]
-    except (OSError, ValueError):
+        return [c.pid for c in psutil.Process(pid).children(recursive=False)]
+    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
         return []
 
 
@@ -191,11 +181,18 @@ class Call:
                 cpu_soft_limit = max(1, math.ceil(time_limit))
                 set_limit(resource.RLIMIT_CPU, cpu_soft_limit, cpu_soft_limit + 5)
             if memory_limit is not None:
-                _, hard_mem_limit = resource.getrlimit(resource.RLIMIT_AS)
-                # Convert memory from MiB to Bytes.
-                set_limit(
-                    resource.RLIMIT_AS, memory_limit * 1024 * 1024, hard_mem_limit
-                )
+                # RLIMIT_AS is not reliably enforced on macOS; best-effort only.
+                try:
+                    _, hard_mem_limit = resource.getrlimit(resource.RLIMIT_AS)
+                    # Convert memory from MiB to Bytes.
+                    set_limit(
+                        resource.RLIMIT_AS, memory_limit * 1024 * 1024, hard_mem_limit
+                    )
+                except (OSError, ValueError) as err:
+                    logging.warning(
+                        f"Memory limiting via RLIMIT_AS is not supported on this "
+                        f"platform: {err}"
+                    )
             set_limit(resource.RLIMIT_CORE, 0, 0)
 
         try:
@@ -330,71 +327,66 @@ class Call:
         parameters to Popen, but neither Popen.wait() nor
         Popen.communicate() allow limiting the redirected output.
 
-        Code adapted from the Python 2 version of subprocess.py.
+        Uses selectors.DefaultSelector() for cross-platform I/O multiplexing
+        (kqueue on macOS, epoll on Linux) instead of the Linux-only select.poll().
         """
+        sel = selectors.DefaultSelector()
         fd_to_infile = {}
         fd_to_outfile = {}
         fd_to_limits = {}
         fd_to_bytes = {}
-
-        poller = select.poll()
-
-        def register_and_append(file_obj, eventmask):
-            poller.register(file_obj.fileno(), eventmask)
-            fd_to_infile[file_obj.fileno()] = file_obj
-            fd_to_bytes[file_obj.fileno()] = 0
-
-        def close_unregister_and_remove(fd):
-            poller.unregister(fd)
-            fd_to_infile[fd].close()
-            fd_to_infile.pop(fd)
-
-        select_POLLIN_POLLPRI = select.POLLIN | select.POLLPRI
 
         for (
             stream_name,
             (new_stream, limits),
         ) in self.redirected_streams_and_limits.items():
             old_stream = getattr(self.process, stream_name)
-            register_and_append(old_stream, select_POLLIN_POLLPRI)
+            sel.register(old_stream, selectors.EVENT_READ)
             fd = old_stream.fileno()
+            fd_to_infile[fd] = old_stream
             fd_to_outfile[fd] = new_stream
             fd_to_limits[fd] = limits
+            fd_to_bytes[fd] = 0
 
         while fd_to_infile:
             try:
-                ready = poller.poll()
+                ready = sel.select()
             except OSError as e:
                 if e.args[0] == errno.EINTR:
                     continue
                 raise
 
-            for fd, mode in ready:
-                if mode & select_POLLIN_POLLPRI:
-                    data = os.read(fd, 4096)
-                    if not data:
-                        close_unregister_and_remove(fd)
-                    if fd_to_outfile[fd]:
-                        outfile = fd_to_outfile[fd]
-                        _, hard_limit = fd_to_limits[fd]
-                        if (
-                            hard_limit is not None
-                            and fd_to_bytes[fd] + len(data) > hard_limit
-                        ):
-                            # Don't write to this outfile in subsequent rounds.
-                            fd_to_outfile[fd] = None
-                            logging.error(
-                                f"{self.name} wrote {hard_limit / 1024} KiB "
-                                f"(hard limit) to {outfile.name} -> abort command"
-                            )
-                            self.process.terminate()
-                            # Strip extra bytes.
-                            data = data[: hard_limit - fd_to_bytes[fd]]
-                        outfile.write(data)
-                        fd_to_bytes[fd] += len(data)
-                else:
-                    # Ignore hang up or errors.
-                    close_unregister_and_remove(fd)
+            for key, _ in ready:
+                fd = key.fd
+                if fd not in fd_to_infile:
+                    continue
+                data = os.read(fd, 4096)
+                if not data:
+                    # EOF: unregister and close.
+                    sel.unregister(fd_to_infile[fd])
+                    fd_to_infile[fd].close()
+                    del fd_to_infile[fd]
+                    continue
+                outfile = fd_to_outfile.get(fd)
+                if outfile:
+                    _, hard_limit = fd_to_limits[fd]
+                    if (
+                        hard_limit is not None
+                        and fd_to_bytes[fd] + len(data) > hard_limit
+                    ):
+                        # Don't write to this outfile in subsequent rounds.
+                        fd_to_outfile[fd] = None
+                        logging.error(
+                            f"{self.name} wrote {hard_limit / 1024} KiB "
+                            f"(hard limit) to {outfile.name} -> abort command"
+                        )
+                        self.process.terminate()
+                        # Strip extra bytes.
+                        data = data[: hard_limit - fd_to_bytes[fd]]
+                    outfile.write(data)
+                    fd_to_bytes[fd] += len(data)
+
+        sel.close()
 
         # Check soft limit.
         for fd, outfile in fd_to_outfile.items():
